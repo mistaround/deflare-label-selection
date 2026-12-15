@@ -1,0 +1,17 @@
+{
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "react": "^19",
+    "react-dom": "^19",
+    "lucide-react": "^0.545.0"
+  },
+  "devDependencies": {
+    "vite": "^7",
+    "typescript": "^5",
+    "@types/react": "^19",
+    "@types/react-dom": "^19"
+  }
+}
