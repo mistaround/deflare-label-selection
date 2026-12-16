@@ -47,7 +47,10 @@ const icons = [Check, X, Sun, HelpCircle, AlertTriangle];
 type Row = {
   id: number;
   path: string;
-  target: string;
+  target: string | null;
+  candidates: { index: number; path: string | null; warning: string }[];
+  selected: number | null;
+  active?: number;
   warning: string;
   label: string;
   note: string;
@@ -75,7 +78,7 @@ async function api(url: string, data?: any) {
   return res.json();
 }
 function src(r: Row, gt = false) {
-  return "/api/image/" + r.id + "?gt=" + gt;
+  return "/api/image/" + r.id + "?gt=" + gt + (gt ? "&index=" + r.active : "");
 }
 const modes = ["双图", "滑动", "闪烁", "差分", "原图", "GT"];
 function Viewer({ r, mode }: { r: Row; mode: number }) {
@@ -159,7 +162,7 @@ function Viewer({ r, mode }: { r: Row; mode: number }) {
             {[false, true].map((gt) => (
               <section key={String(gt)}>
                 {img(flip ? !gt : gt)}
-                <b>{gt !== flip ? "GT" : "INPUT"}</b>
+                <b>{gt !== flip ? "GT #" + r.active : "LQ"}</b>
               </section>
             ))}
           </>
@@ -185,7 +188,7 @@ function Viewer({ r, mode }: { r: Row; mode: number }) {
             )}
             <b>
               {m === 1
-                ? "INPUT  /  GT"
+                ? "LQ  /  GT #" + r.active
                 : m === 3
                   ? "DIFF"
                   : r.target && (m === 5) !== flip
@@ -236,6 +239,7 @@ function App() {
     [job, J] = state<any>(),
     [id, B] = state(0),
     [filter, H] = state("pending"),
+    [pick, setPick] = state<{ id: number; index: number }>(),
     [mode, M] = state(0),
     [note, N] = state(""),
     [blind, L] = state(false),
@@ -244,7 +248,7 @@ function App() {
     [busy, W] = state(false);
   const [form, Q] = state({
       src: "",
-      gt: "",
+      gts: [""],
       suffix: "",
       name: "",
       recursive: true,
@@ -255,7 +259,8 @@ function App() {
   const [run, A] = state({
     stage: "metric",
     model: "",
-    threshold: 0.5,
+    threshold: -2,
+    max_gap: 3,
     prompt: "",
     resume: true,
     scope: "pending",
@@ -269,21 +274,77 @@ function App() {
       (filter === "clean" &&
         (x.vlm?.decision || x.metric?.decision) === "no_flare") ||
       (filter === "warning" && x.warning) ||
+      (filter === "winner" && x.vlm?.best_index != null) ||
+      (filter === "empty" &&
+        x.metric?.scores &&
+        !x.metric.scores.some((v: any) => v.passed)) ||
       (filter === "conflict" &&
-        x.metric?.decision &&
-        x.metric.decision !== "unavailable" &&
+        x.metric?.best_index != null &&
         x.vlm &&
-        x.metric.decision !== x.vlm.decision) ||
+        x.metric.best_index !== x.vlm.best_index) ||
       (filter === "ai" &&
-        [x.vlm, x.metric].some((y) =>
-          ["error", "uncertain", "rejected"].includes(y?.decision),
+        ["error", "uncertain", "rejected"].includes(
+          (x.vlm || x.metric)?.decision,
         )),
   );
   const index = Math.max(
       0,
       list.findIndex((x) => x.id === id),
     ),
-    r = list[index];
+    row = list[index];
+  const [reveal, setReveal] = state(false);
+  const excluded = new Set<number>(
+    (row?.metric?.scores || [])
+      .filter((s: any) => !s.passed)
+      .map((s: any) => s.index),
+  );
+  const visible = (x: Row["candidates"][number]) =>
+    blind || reveal || !excluded.has(x.index) || row?.selected === x.index;
+  const valid = row?.candidates.filter((x) => !x.warning && visible(x)) || [];
+  const active =
+    (pick && pick.id === row?.id && valid.some((x) => x.index === pick.index)
+      ? pick.index
+      : undefined) ??
+    row?.selected ??
+    (!blind ? (row?.vlm?.best_index ?? row?.metric?.best_index) : null) ??
+    valid[0]?.index;
+  const current = valid.find((x) => x.index === active);
+  const r = row && { ...row, active, target: current?.path ?? null };
+  function switchGt(offset: number) {
+    if (valid.length)
+      setPick({
+        id: r.id,
+        index:
+          valid[
+            (valid.findIndex((x) => x.index === active) +
+              offset +
+              valid.length) %
+              valid.length
+          ].index,
+      });
+  }
+  useEffect(() => {
+    setPick(undefined);
+    setReveal(false);
+  }, [row?.id, blind]);
+
+  useEffect(() => {
+    document
+      .querySelector(".candidates .chosen")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [row?.id, active]);
+  const measured = rows.filter(
+    (x) =>
+      x.metric?.scores?.length &&
+      (run.scope === "all" ||
+        x.label === (run.scope === "review" ? "uncertain" : "pending")),
+  );
+  const preview = measured.map(
+    (x) =>
+      x.metric.scores.filter(
+        (s: any) => s.score >= run.threshold && s.gap <= run.max_gap,
+      ).length,
+  );
   const pending = rows.filter((x) => x.label === "pending").length;
   async function act(fn: () => Promise<void>) {
     if (busy) return;
@@ -351,13 +412,33 @@ function App() {
     if (list[index + 1]) new Image().src = src(list[index + 1]);
   }, [r?.id, r?.note]);
   function choose(label: string) {
-    if (!r) return;
+    if (!r || (label === "accepted" && !current)) return;
     act(async () => {
-      await api("label/" + r.id + "?" + new URLSearchParams({ label }), {
-        note,
-      });
+      await api(
+        "label/" +
+          r.id +
+          "?" +
+          new URLSearchParams({
+            label,
+            ...(label === "accepted" ? { selected: String(active) } : {}),
+          }),
+        {
+          note,
+        },
+      );
       B(list[index + 1]?.id || list[index - 1]?.id || r.id);
-      R((prev) => prev.map((x) => (x.id === r.id ? { ...x, label, note } : x)));
+      R((prev) =>
+        prev.map((x) =>
+          x.id === r.id
+            ? {
+                ...x,
+                label,
+                note,
+                selected: label === "accepted" ? active : null,
+              }
+            : x,
+        ),
+      );
     });
   }
   function undo() {
@@ -389,6 +470,8 @@ function App() {
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (k === "[") switchGt(-1);
+      if (k === "]") switchGt(1);
       if (keys.includes(k)) choose(Object.keys(labels)[keys.indexOf(k) + 1]);
       if (k === "arrowright") nav(1);
       if (k === "arrowleft") nav(-1);
@@ -405,8 +488,12 @@ function App() {
       Y(a);
     });
   }
-  function pathInput(k: "src" | "gt" | "out", name: string) {
-    const val = k === "out" ? out.out : form[k];
+  function changePath(k: string, path: string) {
+    if (k === "src") Q({ ...form, src: path });
+    else Q({ ...form, gts: form.gts.map((x, i) => (i === +k ? path : x)) });
+  }
+  function pathInput(k: string, name: string) {
+    const val = k === "out" ? out.out : k === "src" ? form.src : form.gts[+k];
     return (
       <label>
         {name}
@@ -417,7 +504,7 @@ function App() {
             onChange={(e) =>
               k === "out"
                 ? O({ ...out, out: e.target.value })
-                : Q({ ...form, [k]: e.target.value })
+                : changePath(k, e.target.value)
             }
           />
           <button onClick={() => browse(k, info.roots[0])}>
@@ -429,7 +516,13 @@ function App() {
   }
   function scan(save: boolean) {
     act(async () => {
-      const a = await api("import", { ...form, save });
+      if (form.gts.length > 1 && form.gts.some((v) => !v))
+        throw Error("请填写或移除空白 GT 目录");
+      const a = await api("import", {
+        ...form,
+        gts: form.gts.filter(Boolean),
+        save,
+      });
       if (save) {
         await init(a.id);
         modal("");
@@ -438,7 +531,7 @@ function App() {
           "共 " +
             a.total +
             " 张 · " +
-            Object.entries(a.counts)
+            Object.entries({ ...a.counts, ...a.candidates })
               .map(([k, v]) => k + " " + v)
               .join(" / "),
         );
@@ -494,6 +587,8 @@ function App() {
             ...labels,
             warning: "配对提醒",
             clean: "建议无光晕",
+            winner: "VLM 已选优",
+            empty: "初筛无入围",
             ai: "AI 待复核",
             conflict: "意见冲突",
           }).map(([k, v], i) => (
@@ -554,6 +649,46 @@ function App() {
           </div>
           {r ? (
             <>
+              <div className="candidates">
+                {!blind && excluded.size > 0 && (
+                  <button onClick={() => setReveal(!reveal)}>
+                    {reveal ? "收起淘汰项" : "查看淘汰项 " + excluded.size}
+                  </button>
+                )}
+                {r.candidates.filter(visible).map((c) => {
+                  const score = r.metric?.scores?.find(
+                    (s: any) => s.index === c.index,
+                  );
+                  return (
+                    <button
+                      key={c.index}
+                      disabled={!!c.warning}
+                      title={c.path || c.warning}
+                      className={c.index === active ? "chosen" : ""}
+                      onClick={() => setPick({ id: r.id, index: c.index })}
+                    >
+                      {!c.warning && (
+                        <img
+                          src={
+                            src({ ...r, active: c.index }, true) + "&thumb=true"
+                          }
+                        />
+                      )}
+                      <span>
+                        GT #{c.index} {r.selected === c.index ? "✓" : ""}
+                        {!blind && r.vlm?.best_index === c.index && <b> VLM</b>}
+                        <small>
+                          {c.warning ||
+                            (!blind && score
+                              ? (score.passed ? "入围 " : "淘汰 ") +
+                                score.score.toFixed(4)
+                              : "")}
+                        </small>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
               <Viewer r={r} mode={mode} />
               <div className="bar center">
                 <button onClick={() => nav(-1)}>
@@ -594,16 +729,15 @@ function App() {
                 <button
                   key={k}
                   style={{ color: colors[i + 1] }}
-                  disabled={
-                    !r ||
-                    busy ||
-                    (!r.target && i < 2) ||
-                    !!(i === 0 && r.warning)
-                  }
+                  disabled={!r || busy || (!r.target && i === 0)}
                   onClick={() => choose(key)}
                 >
                   <Icon />
-                  {labels[key]}
+                  {i === 0 && r?.target
+                    ? "选 #" + active
+                    : i === 1
+                      ? "全拒"
+                      : labels[key]}
                   <kbd>{k.toUpperCase()}</kbd>
                 </button>
               );
@@ -636,7 +770,14 @@ function App() {
                 <div className="card" key={name}>
                   {name}　{names[x?.decision] || "未运行"}
                   <p>{x?.reason || x?.error}</p>
-                  {x?.quality != null && "质量 " + x.quality}
+                  {x?.best_index != null && <strong>GT #{x.best_index}</strong>}
+                  {x?.scores?.map((s: any) => (
+                    <p key={s.index}>
+                      #{s.index}　Δ {s.delta.toFixed(4)}
+                      <br />
+                      偏差 {s.mae.toFixed(4)} · 落后 {s.gap.toFixed(4)}
+                    </p>
+                  ))}
                 </div>
               ))}
           <h4>审核备注</h4>
@@ -657,7 +798,7 @@ function App() {
             </button>
           ))}
           <p>
-            ← → 切换 · Ctrl Z 撤销
+            [ ] 切换 GT · ← → 切换 LQ · Ctrl Z 撤销
             <br />
             1–6 切换视图 · R 重置
           </p>
@@ -699,7 +840,7 @@ function App() {
                   onClick={() => {
                     field === "out"
                       ? O({ ...out, out: path })
-                      : Q({ ...form, [field]: path });
+                      : changePath(field, path);
                     U("");
                   }}
                 >
@@ -718,7 +859,30 @@ function App() {
                   />
                 </label>
                 {pathInput("src", "原图目录")}
-                {pathInput("gt", "GT 目录（可选）")}
+                {form.gts.map((_, i) => (
+                  <div className="bar gtpath" key={i}>
+                    {pathInput(String(i), "GT #" + i + " 目录")}
+                    {form.gts.length > 1 && (
+                      <button
+                        onClick={() =>
+                          Q({
+                            ...form,
+                            gts: form.gts.filter((_, n) => i !== n),
+                          })
+                        }
+                      >
+                        <X />
+                      </button>
+                    )}
+                  </div>
+                ))}
+                <button onClick={() => Q({ ...form, gts: [...form.gts, ""] })}>
+                  <Plus />
+                  添加候选目录
+                </button>
+                <p>
+                  按目录顺序编号，从 0 开始。按相对路径匹配，缺图不改变编号。
+                </p>
                 <label>
                   GT 文件名后缀
                   <input
@@ -771,26 +935,65 @@ function App() {
                   </select>
                 </label>
                 {run.stage !== "vlm" && (
-                  <label>
-                    指标阈值 {run.threshold} · 当前为预留接口
-                    <input
-                      type="range"
-                      min="0"
-                      max="1"
-                      step=".01"
-                      value={run.threshold}
-                      onChange={(e) =>
-                        A({ ...run, threshold: +e.target.value })
-                      }
-                    />
-                  </label>
+                  <>
+                    <p>
+                      实验基线 · 得分 = LQ 与 GT 的高亮强度差 − RGB
+                      平均绝对误差。默认不淘汰，建议先观察分布。
+                    </p>
+                    <label>
+                      最低得分（−2 关闭）
+                      <input
+                        type="number"
+                        min="-2"
+                        max="1"
+                        step="0.001"
+                        defaultValue={run.threshold}
+                        onChange={(e) =>
+                          A({
+                            ...run,
+                            threshold:
+                              e.target.value === "" ? -2 : +e.target.value,
+                          })
+                        }
+                      />
+                    </label>
+                    <label>
+                      允许落后本组最高分（3 关闭）
+                      <input
+                        type="number"
+                        min="0"
+                        max="3"
+                        step="0.001"
+                        defaultValue={run.max_gap}
+                        onChange={(e) =>
+                          A({
+                            ...run,
+                            max_gap:
+                              e.target.value === "" ? 3 : +e.target.value,
+                          })
+                        }
+                      />
+                    </label>
+                    {preview.length > 0 && (
+                      <p>
+                        按已有分数预估 · {preview.length} 组，入围{" "}
+                        {preview.reduce((a, b) => a + b, 0)} 张，全部淘汰{" "}
+                        {preview.filter((n) => n === 0).length} 组
+                      </p>
+                    )}
+                  </>
                 )}
                 {run.stage !== "metric" && (
                   <>
                     <p>
                       图像将发送至 {info.endpoint || "未配置的 VLM_BASE_URL"}
-                      。先判断光晕，确认存在后再对比 GT。
+                      。每组一次发送 LQ 和全部入围 GT。单独跑 VLM
+                      会沿用已有初筛，未初筛时使用全部有效候选。
                     </p>
+                    <details>
+                      <summary>查看选优提示词</summary>
+                      <p className="prompt">{info.prompt}</p>
+                    </details>
                     <label>
                       模型
                       <input
@@ -860,7 +1063,7 @@ function App() {
                     onChange={(e) => O({ ...out, clean: e.target.value })}
                   >
                     <option value="original">仅原图</option>
-                    <option value="pair">保留已有配对</option>
+                    <option value="pair">仅单候选时保留配对</option>
                     <option value="identity">原图同时作为 GT</option>
                   </select>
                 </label>

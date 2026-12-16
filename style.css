@@ -317,3 +317,43 @@ label select {
     min-width: 845px;
   }
 }
+.candidates {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 4px 0 10px;
+  flex-shrink: 0;
+}
+.candidates button {
+  flex: none;
+  padding: 5px 10px 5px 5px;
+  text-align: left;
+}
+.candidates img {
+  width: 72px;
+  height: 50px;
+  object-fit: contain;
+  background: #090b0d;
+}
+.candidates small {
+  display: block;
+  font: 12px monospace;
+  margin-top: 4px;
+}
+.candidates .chosen {
+  border-color: var(--accent);
+  background: #193635;
+}
+.candidates b {
+  color: var(--accent);
+}
+.gtpath label {
+  flex: 1;
+  margin: 6px 0;
+}
+.gtpath > button {
+  margin-top: 21px;
+}
+.prompt {
+  white-space: pre-wrap;
+}
